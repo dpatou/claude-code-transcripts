@@ -8,6 +8,7 @@ from click.testing import CliRunner
 
 from claude_code_transcripts import (
     cli,
+    detect_github_repo,
     find_all_sessions,
     get_project_display_name,
     generate_batch_html,
@@ -413,3 +414,335 @@ class TestAllCommand:
         assert "project-a" not in result.output
         # Should not create any files
         assert not (output_dir / "index.html").exists()
+
+
+@pytest.fixture
+def mock_projects_with_repos():
+    """Create a mock projects structure with GitHub repo info in git push output."""
+    import json
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        projects_dir = Path(tmpdir)
+
+        # Create project-a (worktree 1) with repo detected
+        project_a = projects_dir / "-home-user-worktrees-feature-x-myapp"
+        project_a.mkdir(parents=True)
+
+        # Session with git push output containing repo URL
+        session_a1 = project_a / "abc123.jsonl"
+        session_a1.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2025-01-01T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Push to repo"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": "2025-01-01T10:00:05.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "content": "remote: Create a pull request at https://github.com/owner/myapp/pull/new/feature-x",
+                            }
+                        ],
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        # Create project-b (worktree 2 of same repo)
+        project_b = projects_dir / "-home-user-worktrees-feature-y-myapp"
+        project_b.mkdir(parents=True)
+
+        session_b1 = project_b / "def456.jsonl"
+        session_b1.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2025-01-02T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Another push"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": "2025-01-02T10:00:05.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "content": "remote: https://github.com/owner/myapp/pull/new/feature-y",
+                            }
+                        ],
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        # Create project-c (different repo)
+        project_c = projects_dir / "-home-user-projects-other"
+        project_c.mkdir(parents=True)
+
+        session_c1 = project_c / "ghi789.jsonl"
+        session_c1.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2025-01-03T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Push to other repo"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": "2025-01-03T10:00:05.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "content": "remote: https://github.com/someone/other/pull/new/main",
+                            }
+                        ],
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        # Create project-d (no repo detected)
+        project_d = projects_dir / "-home-user-projects-norepo"
+        project_d.mkdir(parents=True)
+
+        session_d1 = project_d / "jkl012.jsonl"
+        session_d1.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2025-01-04T10:00:00.000Z",
+                    "message": {"role": "user", "content": "No git push here"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": "2025-01-04T10:00:05.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Done!"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        yield projects_dir
+
+
+class TestFindAllSessionsGroupBy:
+    """Tests for find_all_sessions with group_by parameter."""
+
+    def test_group_by_path_default(self, mock_projects_with_repos):
+        """Test that group_by='path' (default) groups by folder."""
+        result = find_all_sessions(mock_projects_with_repos)
+
+        # Should have 4 projects (one per folder)
+        assert len(result) == 4
+
+        project_names = [p["name"] for p in result]
+        # get_project_display_name transforms paths differently
+        assert any("feature-x" in name for name in project_names)
+        assert any("feature-y" in name for name in project_names)
+        assert "other" in project_names
+        assert "norepo" in project_names
+
+    def test_group_by_repo_merges_same_repo(self, mock_projects_with_repos):
+        """Test that group_by='repo' groups sessions from same repo together."""
+        result = find_all_sessions(mock_projects_with_repos, group_by="repo")
+
+        # Should have 3 projects: owner/myapp, someone/other, norepo (fallback)
+        assert len(result) == 3
+
+        project_names = [p["name"] for p in result]
+        assert "owner/myapp" in project_names
+        assert "someone/other" in project_names
+        # The no-repo project should fallback to path-based name
+        assert "norepo" in project_names
+
+    def test_group_by_repo_includes_is_repo_flag(self, mock_projects_with_repos):
+        """Test that projects have is_repo flag set correctly."""
+        result = find_all_sessions(mock_projects_with_repos, group_by="repo")
+
+        for project in result:
+            if project["name"] in ["owner/myapp", "someone/other"]:
+                assert project.get("is_repo") is True
+            else:
+                assert project.get("is_repo") is False
+
+    def test_group_by_repo_sessions_have_cwd(self, mock_projects_with_repos):
+        """Test that sessions include cwd (original path) when grouping by repo."""
+        result = find_all_sessions(mock_projects_with_repos, group_by="repo")
+
+        # Find the myapp project
+        myapp = next(p for p in result if p["name"] == "owner/myapp")
+
+        # Should have 2 sessions from different worktrees
+        assert len(myapp["sessions"]) == 2
+
+        # Each session should have a cwd showing original path
+        cwds = [s.get("cwd") for s in myapp["sessions"]]
+        assert any("feature-x" in cwd for cwd in cwds)
+        assert any("feature-y" in cwd for cwd in cwds)
+
+    def test_group_by_repo_fallback_to_path(self, mock_projects_with_repos):
+        """Test that sessions without repo fall back to path grouping."""
+        result = find_all_sessions(mock_projects_with_repos, group_by="repo")
+
+        # The norepo project should exist with path-based grouping
+        norepo = next(p for p in result if p["name"] == "norepo")
+        assert norepo is not None
+        assert norepo.get("is_repo") is False
+        assert len(norepo["sessions"]) == 1
+
+
+class TestAllGroupByCommand:
+    """Tests for the --group-by CLI option."""
+
+    def test_group_by_option_exists(self):
+        """Test that --group-by option is available."""
+        runner = CliRunner()
+        result = runner.invoke(cli, ["all", "--help"])
+
+        assert result.exit_code == 0
+        assert "--group-by" in result.output
+        assert "path" in result.output
+        assert "repo" in result.output
+
+    def test_group_by_repo_in_dry_run(self, mock_projects_with_repos, output_dir):
+        """Test that --group-by repo works in dry run mode."""
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "all",
+                "--source",
+                str(mock_projects_with_repos),
+                "--output",
+                str(output_dir),
+                "--group-by",
+                "repo",
+                "--dry-run",
+            ],
+        )
+
+        assert result.exit_code == 0
+        # Should show repo-grouped projects
+        assert "owner/myapp" in result.output
+        assert "someone/other" in result.output
+
+    def test_group_by_repo_creates_repo_directories(
+        self, mock_projects_with_repos, output_dir
+    ):
+        """Test that --group-by repo creates flat directories with sanitized names."""
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "all",
+                "--source",
+                str(mock_projects_with_repos),
+                "--output",
+                str(output_dir),
+                "--group-by",
+                "repo",
+            ],
+        )
+
+        assert result.exit_code == 0
+        # Should create flat directories with owner-repo naming (not nested)
+        assert (output_dir / "owner-myapp").exists()
+        assert (output_dir / "someone-other").exists()
+        # Should NOT create nested owner/repo directories
+        assert not (output_dir / "owner" / "myapp").exists()
+
+
+class TestDetectGithubRepo:
+    """Tests for detect_github_repo function."""
+
+    def test_detects_repo_from_git_push(self):
+        """Test detecting repo from git push output."""
+        loglines = [
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "content": "remote: https://github.com/dpatou/myproject/pull/new/feature",
+                        }
+                    ]
+                },
+            }
+        ]
+        assert detect_github_repo(loglines) == "dpatou/myproject"
+
+    def test_skips_example_repo_names(self):
+        """Test that example repo names like owner/repo are skipped."""
+        loglines = [
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            # Example in documentation followed by real repo
+                            "content": (
+                                "Use github.com/owner/repo/pull/new/branch for PRs. "
+                                "Pushed to github.com/realowner/realrepo/pull/new/main"
+                            ),
+                        }
+                    ]
+                },
+            }
+        ]
+        # Should skip "owner/repo" and return "realowner/realrepo"
+        assert detect_github_repo(loglines) == "realowner/realrepo"
+
+    def test_returns_none_if_only_example_repos(self):
+        """Test that None is returned if only example repos are found."""
+        loglines = [
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "content": "Example: github.com/owner/repo/pull/new/feature",
+                        }
+                    ]
+                },
+            }
+        ]
+        assert detect_github_repo(loglines) is None
+
+    def test_returns_none_if_no_match(self):
+        """Test that None is returned if no repo is found."""
+        loglines = [
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "No git push here"}]},
+            }
+        ]
+        assert detect_github_repo(loglines) is None

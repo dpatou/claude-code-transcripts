@@ -171,6 +171,7 @@ Options:
 
 - `-s, --source DIRECTORY` - source directory (default: `~/.claude/projects`)
 - `-o, --output DIRECTORY` - output directory (default: `./claude-archive`)
+- `--group-by [path|repo]` - group sessions by filesystem path (default) or GitHub repo
 - `--include-agents` - include agent session files (excluded by default)
 - `--dry-run` - show what would be converted without creating files
 - `--open` - open the generated archive in your default browser
@@ -190,7 +191,19 @@ claude-code-transcripts all -o ./my-archive
 
 # Include agent sessions
 claude-code-transcripts all --include-agents
+
+# Group sessions by GitHub repo (useful for git worktrees)
+claude-code-transcripts all --group-by repo
 ```
+
+### Grouping by GitHub repo
+
+When using `--group-by repo`, sessions are grouped by the GitHub repository they belong to instead of their filesystem path. This is useful when:
+
+- You use git worktrees (multiple checkouts of the same repo in different directories)
+- You want to see all sessions for a project together regardless of directory
+
+The repo is detected from `git push` output in the session. Sessions without a detected repo fall back to path-based grouping. Projects grouped by repo are marked with a 🔗 icon in the archive.
 
 ## Development
 

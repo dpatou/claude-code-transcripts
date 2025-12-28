@@ -42,6 +42,18 @@ COMMIT_PATTERN = re.compile(r"\[[\w\-/]+ ([a-f0-9]{7,})\] (.+?)(?:\n|$)")
 GITHUB_REPO_PATTERN = re.compile(
     r"github\.com/([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+)/pull/new/"
 )
+# Common example repo names to ignore (documentation/tutorials)
+EXAMPLE_REPO_NAMES = {
+    "owner/repo",
+    "owner/repository",
+    "username/repo",
+    "username/repository",
+    "user/repo",
+    "your-username/your-repo",
+    "your-org/your-repo",
+    "organization/repository",
+    "org/repo",
+}
 
 PROMPTS_PER_PAGE = 5
 LONG_TEXT_THRESHOLD = (
@@ -242,13 +254,19 @@ def get_project_display_name(folder_name):
     return folder_name
 
 
-def find_all_sessions(folder, include_agents=False):
+def find_all_sessions(folder, include_agents=False, group_by="path"):
     """Find all sessions in a Claude projects folder, grouped by project.
 
     Returns a list of project dicts, each containing:
     - name: display name for the project
     - path: Path to the project folder
-    - sessions: list of session dicts with path, summary, mtime, size
+    - is_repo: True if this project is grouped by GitHub repo
+    - sessions: list of session dicts with path, summary, mtime, size, cwd, repo
+
+    Args:
+        folder: Path to the Claude projects folder
+        include_agents: Whether to include agent-* session files
+        group_by: "path" (default) groups by folder, "repo" groups by GitHub repo
 
     Sessions are sorted by modification time (most recent first) within each project.
     Projects are sorted by their most recent session.
@@ -271,12 +289,34 @@ def find_all_sessions(folder, include_agents=False):
 
         # Get project folder
         project_folder = session_file.parent
-        project_key = project_folder.name
+        folder_name = project_folder.name
+        cwd_display = get_project_display_name(folder_name)
+
+        # Detect GitHub repo if grouping by repo
+        repo = None
+        if group_by == "repo":
+            session_data = _parse_jsonl_file(session_file)
+            repo = detect_github_repo(session_data.get("loglines", []))
+
+        # Determine project key and display name based on grouping mode
+        if group_by == "repo" and repo:
+            project_key = repo
+            display_name = repo
+            # Sanitize for filesystem: owner/repo -> owner-repo
+            dir_name = repo.replace("/", "-")
+            is_repo = True
+        else:
+            project_key = folder_name
+            display_name = cwd_display
+            dir_name = cwd_display
+            is_repo = False
 
         if project_key not in projects:
             projects[project_key] = {
-                "name": get_project_display_name(project_key),
+                "name": display_name,
+                "dir_name": dir_name,
                 "path": project_folder,
+                "is_repo": is_repo,
                 "sessions": [],
             }
 
@@ -287,6 +327,8 @@ def find_all_sessions(folder, include_agents=False):
                 "summary": summary,
                 "mtime": stat.st_mtime,
                 "size": stat.st_size,
+                "cwd": cwd_display,
+                "repo": repo,
             }
         )
 
@@ -304,7 +346,11 @@ def find_all_sessions(folder, include_agents=False):
 
 
 def generate_batch_html(
-    source_folder, output_dir, include_agents=False, progress_callback=None
+    source_folder,
+    output_dir,
+    include_agents=False,
+    progress_callback=None,
+    group_by="path",
 ):
     """Generate HTML archive for all sessions in a Claude projects folder.
 
@@ -319,6 +365,7 @@ def generate_batch_html(
         include_agents: Whether to include agent-* session files
         progress_callback: Optional callback(project_name, session_name, current, total)
             called after each session is processed
+        group_by: "path" (default) groups by folder, "repo" groups by GitHub repo
 
     Returns statistics dict with total_projects, total_sessions, failed_sessions, output_dir.
     """
@@ -327,7 +374,9 @@ def generate_batch_html(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Find all sessions
-    projects = find_all_sessions(source_folder, include_agents=include_agents)
+    projects = find_all_sessions(
+        source_folder, include_agents=include_agents, group_by=group_by
+    )
 
     # Calculate total for progress tracking
     total_session_count = sum(len(p["sessions"]) for p in projects)
@@ -337,8 +386,10 @@ def generate_batch_html(
 
     # Process each project
     for project in projects:
-        project_dir = output_dir / project["name"]
-        project_dir.mkdir(exist_ok=True)
+        # Use dir_name for filesystem (sanitized), fall back to name
+        project_dir_name = project.get("dir_name", project["name"])
+        project_dir = output_dir / project_dir_name
+        project_dir.mkdir(parents=True, exist_ok=True)
 
         # Process each session
         for session in project["sessions"]:
@@ -394,6 +445,7 @@ def _generate_project_index(project, output_dir):
                 "summary": session["summary"],
                 "date": mod_time.strftime("%Y-%m-%d %H:%M"),
                 "size_kb": session["size"] / 1024,
+                "cwd": session.get("cwd"),
             }
         )
 
@@ -401,6 +453,7 @@ def _generate_project_index(project, output_dir):
         project_name=project["name"],
         sessions=sessions_data,
         session_count=len(sessions_data),
+        is_repo=project.get("is_repo", False),
         css=CSS,
         js=JS,
     )
@@ -431,8 +484,10 @@ def _generate_master_index(projects, output_dir):
         projects_data.append(
             {
                 "name": project["name"],
+                "dir_name": project.get("dir_name", project["name"]),
                 "session_count": session_count,
                 "recent_date": recent_date,
+                "is_repo": project.get("is_repo", False),
             }
         )
 
@@ -600,7 +655,10 @@ def detect_github_repo(loglines):
     Looks for patterns like:
     - github.com/owner/repo/pull/new/branch (from git push messages)
 
-    Returns the first detected repo (owner/name) or None.
+    Skips common example repo names (owner/repo, username/repository, etc.)
+    that appear in documentation or tutorials.
+
+    Returns the first detected real repo (owner/name) or None.
     """
     for entry in loglines:
         message = entry.get("message", {})
@@ -613,9 +671,11 @@ def detect_github_repo(loglines):
             if block.get("type") == "tool_result":
                 result_content = block.get("content", "")
                 if isinstance(result_content, str):
-                    match = GITHUB_REPO_PATTERN.search(result_content)
-                    if match:
-                        return match.group(1)
+                    # Find all matches and return first non-example
+                    for match in GITHUB_REPO_PATTERN.finditer(result_content):
+                        repo = match.group(1)
+                        if repo not in EXAMPLE_REPO_NAMES:
+                            return repo
     return None
 
 
@@ -1927,7 +1987,13 @@ def web_cmd(
     is_flag=True,
     help="Suppress all output except errors.",
 )
-def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
+@click.option(
+    "--group-by",
+    type=click.Choice(["path", "repo"]),
+    default="path",
+    help="Group sessions by filesystem path (default) or GitHub repo.",
+)
+def all_cmd(source, output, include_agents, dry_run, open_browser, quiet, group_by):
     """Convert all local Claude Code sessions to a browsable HTML archive.
 
     Creates a directory structure with:
@@ -1949,7 +2015,9 @@ def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
     if not quiet:
         click.echo(f"Scanning {source}...")
 
-    projects = find_all_sessions(source, include_agents=include_agents)
+    projects = find_all_sessions(
+        source, include_agents=include_agents, group_by=group_by
+    )
 
     if not projects:
         if not quiet:
@@ -1993,6 +2061,7 @@ def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
         output,
         include_agents=include_agents,
         progress_callback=on_progress,
+        group_by=group_by,
     )
 
     # Report any failures
